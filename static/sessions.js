@@ -2129,12 +2129,25 @@ function _isChildSession(s){
   return !!(s&&s.parent_session_id&&s.relationship_type==='child_session');
 }
 
-function _sessionLineageKey(s, sessionIdsInList){
+function _sessionLineageKey(s, sessionIdsInList, sessionsById, childrenByParent){
   if(!s||!s.session_id) return null;
   if(_isChildSession(s)) return null;
   if(s.session_source==='fork') return null;
   const lineageKey=s._lineage_root_id||s.lineage_root_id||null;
   if(lineageKey) return lineageKey;
+  // Compression root segments often lack explicit _lineage_root_id metadata in
+  // /api/sessions — only the continuation child carries it. When the parent was
+  // ended by compression and a continuation child points back to it, collapse
+  // both rows under the parent session_id; otherwise the sidebar shows the old
+  // prefix snapshot and the continuation as duplicates.
+  if((s.end_reason==='compression' || s.end_reason==='cli_close') && childrenByParent){
+    const children=childrenByParent.get(s.session_id)||[];
+    for(const child of children){
+      if(!child||child.session_source==='fork'||_isChildSession(child)) continue;
+      const childLineage=child._lineage_root_id||child.lineage_root_id||null;
+      if(childLineage===s.session_id) return s.session_id;
+    }
+  }
   // If parent_session_id points to another session in the current list,
   // this is a subagent/fork child without compression metadata — don't
   // collapse it into lineage (#494). Compression continuations carry an
@@ -2314,10 +2327,18 @@ function _syncSidebarExpansionForActiveSession(rows, activeSid){
 
 function _collapseSessionLineageForSidebar(sessions){
   const result=[];
-  const sessionIdsInList=new Set((sessions||[]).map(s=>s.session_id));
+  const rows=sessions||[];
+  const sessionIdsInList=new Set(rows.map(s=>s.session_id));
+  const sessionsById=new Map(rows.filter(s=>s&&s.session_id).map(s=>[s.session_id,s]));
+  const childrenByParent=new Map();
+  for(const s of rows){
+    if(!s||!s.parent_session_id) continue;
+    if(!childrenByParent.has(s.parent_session_id)) childrenByParent.set(s.parent_session_id,[]);
+    childrenByParent.get(s.parent_session_id).push(s);
+  }
   const groups=new Map();
-  for(const s of sessions||[]){
-    const key=_sessionLineageKey(s, sessionIdsInList);
+  for(const s of rows){
+    const key=_sessionLineageKey(s, sessionIdsInList, sessionsById, childrenByParent);
     if(!key){result.push(s);continue;}
     if(!groups.has(key)) groups.set(key,[]);
     groups.get(key).push(s);

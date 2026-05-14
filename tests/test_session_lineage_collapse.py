@@ -170,6 +170,46 @@ console.log(JSON.stringify(collapsed));
     assert [seg["session_id"] for seg in collapsed[0]["_lineage_segments"]] == ["seg10", "seg9", "seg8", "seg7"]
 
 
+def test_sidebar_lineage_collapse_uses_continuation_child_when_parent_lacks_explicit_root():
+    """A compressed parent + continuation child should still collapse as one row.
+
+    Some /api/sessions payloads only carry the lineage root on the continuation
+    child, not on the ended parent snapshot. The sidebar should infer the shared
+    lineage key from that child instead of rendering duplicate rows.
+    """
+    js = SESSIONS_JS_PATH.read_text(encoding="utf-8")
+    source = f"""
+const src = {js!r};
+function extractFunc(name) {{
+  const re = new RegExp('function\\\\s+' + name + '\\\\s*\\\\(');
+  const start = src.search(re);
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{{', start);
+  let depth = 1; i++;
+  while (depth > 0 && i < src.length) {{
+    if (src[i] === '{{') depth++;
+    else if (src[i] === '}}') depth--;
+    i++;
+  }}
+  return src.slice(start, i);
+}}
+eval(extractFunc('_sessionTimestampMs'));
+eval(extractFunc('_isChildSession'));
+eval(extractFunc('_sessionLineageKey'));
+eval(extractFunc('_collapseSessionLineageForSidebar'));
+const sessions = [
+  {{session_id:'old', title:'Old snapshot', end_reason:'compression', updated_at:10, last_message_at:10}},
+  {{session_id:'tip', title:'New tip', parent_session_id:'old', updated_at:20, last_message_at:20, _lineage_root_id:'old'}},
+];
+const collapsed = _collapseSessionLineageForSidebar(sessions);
+console.log(JSON.stringify(collapsed));
+"""
+    collapsed = json.loads(_run_node(source))
+    assert [row["session_id"] for row in collapsed] == ["tip"]
+    assert collapsed[0]["_lineage_collapsed_count"] == 2
+    assert [seg["session_id"] for seg in collapsed[0]["_lineage_segments"]] == ["tip", "old"]
+
+
 def test_sidebar_lineage_collapse_prefers_highest_compression_segment_over_touched_parent():
     """A touched parent segment must not hide the newer compressed tip.
 

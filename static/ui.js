@@ -890,8 +890,19 @@ function _addLiveModelsToSelect(provider, models, sel){
   // (e.g. '@ollama-cloud:qwen3-vl:235b-instruct') and split(':',2) would
   // truncate the tag suffix in JS (the limit arg discards extras, unlike Python).
   const _normId=id=>{
-    let s=String(id||'');
-    if(s.startsWith('@')&&s.includes(':')) s=s.substring(s.indexOf(':')+1); // strip only @provider:
+    let s=String(id||'').trim();
+    if(s.startsWith('@')){
+      // Strip only the provider prefix. For nested provider ids like
+      // @custom:cpa:gpt-5.4 we must preserve the model portion after the
+      // SECOND colon; otherwise we normalise to cpa:gpt-5.4 and fail to dedup
+      // against the static gpt-5.4 entry.
+      const firstColon=s.indexOf(':');
+      if(firstColon!==-1){
+        const rest=s.substring(firstColon+1);
+        const secondColon=rest.indexOf(':');
+        s=secondColon===-1?rest:rest.substring(secondColon+1);
+      }
+    }
     s=s.split('/').pop();                                                    // strip namespace prefix
     return s.replace(/-/g,'.').toLowerCase();
   };

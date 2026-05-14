@@ -16,8 +16,9 @@ class TestIssue907LiveModelDedup:
         # _normId helper and existingNorm set must be present in _addLiveModelsToSelect
         fn_idx = UI_JS.find('function _addLiveModelsToSelect(')
         assert fn_idx != -1, "_addLiveModelsToSelect not found"
-        # Find the closing brace of the function (~800 chars is enough)
-        fn_body = UI_JS[fn_idx:fn_idx + 2000]
+        # Slice generously; comments in this function can grow and a short
+        # fixed window makes this regression test brittle.
+        fn_body = UI_JS[fn_idx:fn_idx + 3200]
         assert '_normId' in fn_body or 'existingNorm' in fn_body, (
             "_addLiveModelsToSelect must normalise IDs before dedup check (#907)"
         )
@@ -25,7 +26,7 @@ class TestIssue907LiveModelDedup:
     def test_normId_strips_at_prefix(self):
         # The _normId lambda/function must strip @provider: prefix
         fn_idx = UI_JS.find('function _addLiveModelsToSelect(')
-        fn_body = UI_JS[fn_idx:fn_idx + 2000]
+        fn_body = UI_JS[fn_idx:fn_idx + 3200]
         has_at_strip = ("startsWith('@')" in fn_body or "split(':'" in fn_body)
         assert has_at_strip, (
             "_normId in _addLiveModelsToSelect must strip @provider: prefix for dedup (#907)"
@@ -33,7 +34,7 @@ class TestIssue907LiveModelDedup:
 
     def test_existingNorm_used_as_guard(self):
         fn_idx = UI_JS.find('function _addLiveModelsToSelect(')
-        fn_body = UI_JS[fn_idx:fn_idx + 2000]
+        fn_body = UI_JS[fn_idx:fn_idx + 3200]
         assert 'existingNorm.has(' in fn_body, (
             "_addLiveModelsToSelect must check existingNorm before appending (#907)"
         )
@@ -47,7 +48,7 @@ class TestIssue907LiveModelDedup:
         """
         fn_idx = UI_JS.find('function _addLiveModelsToSelect(')
         assert fn_idx != -1
-        fn_body = UI_JS[fn_idx:fn_idx + 2000]
+        fn_body = UI_JS[fn_idx:fn_idx + 3200]
         # The implementation must use indexOf/substring or split().slice(1).join(),
         # not split(':', 2)[1] which truncates the tail.
         good = 'indexOf' in fn_body or "slice(1).join(':')" in fn_body
@@ -60,6 +61,21 @@ class TestIssue907LiveModelDedup:
         assert "split(':',2)[1]" not in fn_body and "split(':', 2)[1]" not in fn_body, (
             "_normId still uses split(':', 2)[1] which truncates multi-colon IDs in JS; "
             "use indexOf/substring instead."
+        )
+
+    def test_normId_handles_nested_custom_provider_prefixes(self):
+        """@custom:<name>:model must normalise to the bare model id for dedup.
+
+        The old logic stripped only the first colon and turned
+        @custom:cpa:gpt-5.4 into cpa:gpt-5.4, which failed to dedup against a
+        static bare gpt-5.4 option already present in the dropdown.
+        """
+        fn_idx = UI_JS.find('function _addLiveModelsToSelect(')
+        assert fn_idx != -1
+        fn_body = UI_JS[fn_idx:fn_idx + 2400]
+        assert 'SECOND colon' in fn_body or 'secondColon' in fn_body or 'rest.substring(secondColon+1)' in fn_body, (
+            "_normId must explicitly preserve the portion after the second colon "
+            "for nested custom provider ids like @custom:cpa:gpt-5.4."
         )
 
 

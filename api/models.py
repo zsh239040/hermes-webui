@@ -18,6 +18,51 @@ from api.config import (
     LOCK, STREAMS, STREAMS_LOCK, DEFAULT_WORKSPACE, DEFAULT_MODEL, PROJECTS_FILE, HOME,
     get_effective_default_model, _get_session_agent_lock,
 )
+
+def _session_dir_for_profile(profile=None) -> Path:
+    """Return the WebUI session directory for a logical profile."""
+    try:
+        from api.profiles import get_active_profile_name, get_hermes_home_for_profile, _is_root_profile
+        effective = profile if profile is not None else get_active_profile_name()
+        if not effective or _is_root_profile(effective):
+            SESSION_DIR.mkdir(parents=True, exist_ok=True)
+            return SESSION_DIR
+        d = Path(get_hermes_home_for_profile(effective)).expanduser().resolve() / 'webui_state' / 'sessions'
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    except Exception:
+        SESSION_DIR.mkdir(parents=True, exist_ok=True)
+        return SESSION_DIR
+
+
+def _session_index_file_for_profile(profile=None) -> Path:
+    return _session_dir_for_profile(profile) / '_index.json'
+
+
+def _projects_file_for_profile(profile=None) -> Path:
+    try:
+        from api.profiles import get_active_profile_name, get_hermes_home_for_profile, _is_root_profile
+        effective = profile if profile is not None else get_active_profile_name()
+        if not effective or _is_root_profile(effective):
+            return PROJECTS_FILE
+        d = Path(get_hermes_home_for_profile(effective)).expanduser().resolve() / 'webui_state'
+        d.mkdir(parents=True, exist_ok=True)
+        return d / 'projects.json'
+    except Exception:
+        return PROJECTS_FILE
+
+
+def session_dir_for_active_profile() -> Path:
+    return _session_dir_for_profile()
+
+
+def session_index_file_for_active_profile() -> Path:
+    return _session_index_file_for_profile()
+
+
+def projects_file_for_active_profile() -> Path:
+    return _projects_file_for_profile()
+
 from api.workspace import get_last_workspace
 from api.agent_sessions import read_importable_agent_session_rows, read_session_lineage_metadata
 
@@ -57,7 +102,7 @@ def _cleanup_stale_tmp_files() -> None:
     """
     cutoff = time.time() - _STALE_TMP_AGE_SECONDS
     try:
-        for p in SESSION_DIR.glob('*.tmp.*'):
+        for p in _session_dir_for_profile().glob('*.tmp.*'):
             try:
                 if p.stat().st_mtime < cutoff:
                     p.unlink(missing_ok=True)
@@ -83,7 +128,7 @@ def _index_entry_exists(session_id: str, in_memory_ids=None) -> bool:
             in_memory_ids = set(SESSIONS.keys())
     if session_id in in_memory_ids:
         return True
-    p = SESSION_DIR / f'{session_id}.json'
+    p = _session_dir_for_profile().joinpath(f'{session_id}.json')
     return p.exists()
 
 
@@ -98,14 +143,15 @@ def _write_session_index(updates=None):
     LOCK protects in-memory state snapshots and payload construction only;
     disk I/O (write/flush/fsync/replace) always runs outside LOCK.
     """
-    _tmp = SESSION_INDEX_FILE.with_suffix(f'.tmp.{os.getpid()}.{threading.current_thread().ident}')
+    _index_file = _session_index_file_for_profile()
+    _tmp = _index_file.with_suffix(f'.tmp.{os.getpid()}.{threading.current_thread().ident}')
 
     with _INDEX_WRITE_LOCK:
         # Lazy full-rebuild path — used when index doesn't exist yet.
-        if updates is None or not SESSION_INDEX_FILE.exists():
+        if updates is None or not _index_file.exists():
             _cleanup_stale_tmp_files()  # best-effort sweep on startup / first call
             entries = []
-            for p in SESSION_DIR.glob('*.json'):
+            for p in _session_dir_for_profile().glob('*.json'):
                 if p.name.startswith('_'):
                     continue
                 try:
@@ -128,7 +174,7 @@ def _write_session_index(updates=None):
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(_tmp, SESSION_INDEX_FILE)
+                os.replace(_tmp, _index_file)
             except Exception:
                 # Best-effort cleanup of stale tmp on failure
                 try:
@@ -143,14 +189,14 @@ def _write_session_index(updates=None):
         _fallback = False
         try:
             with LOCK:
-                existing = json.loads(SESSION_INDEX_FILE.read_text(encoding='utf-8'))
+                existing = json.loads(_index_file.read_text(encoding='utf-8'))
                 in_memory_ids = set(SESSIONS.keys())
 
                 # Avoid N filesystem exists() checks under LOCK by collecting
                 # on-disk IDs once.
                 on_disk_ids = {
                     p.stem
-                    for p in SESSION_DIR.glob('*.json')
+                    for p in _session_dir_for_profile().glob('*.json')
                     if not p.name.startswith('_')
                 }
 
@@ -179,7 +225,7 @@ def _write_session_index(updates=None):
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(_tmp, SESSION_INDEX_FILE)
+                os.replace(_tmp, _index_file)
             except Exception:
                 try:
                     _tmp.unlink(missing_ok=True)
@@ -298,7 +344,7 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=65536):
 def _lookup_index_message_count(session_id):
     """Return the indexed message count without loading the full session file."""
     try:
-        entries = json.loads(SESSION_INDEX_FILE.read_text(encoding='utf-8'))
+        entries = json.loads(_session_index_file_for_profile().read_text(encoding='utf-8'))
     except Exception:
         return None
     if not isinstance(entries, list):
@@ -394,7 +440,7 @@ class Session:
 
     @property
     def path(self):
-        return SESSION_DIR / f'{self.session_id}.json'
+        return _session_dir_for_profile(self.profile) / f'{self.session_id}.json'
 
     def save(self, touch_updated_at: bool = True, skip_index: bool = False) -> None:
         # ── #1558 P0 guard ──────────────────────────────────────────────
@@ -513,7 +559,7 @@ class Session:
         # Validate session ID format to prevent path traversal
         if not sid or not all(c in '0123456789abcdefghijklmnopqrstuvwxyz_' for c in sid):
             return None
-        p = SESSION_DIR / f'{sid}.json'
+        p = _session_dir_for_profile().joinpath(f'{sid}.json')
         if not p.exists():
             return None
         return cls(**json.loads(p.read_text(encoding='utf-8')))
@@ -529,7 +575,7 @@ class Session:
         """
         if not sid or not all(c in '0123456789abcdefghijklmnopqrstuvwxyz_' for c in sid):
             return None
-        p = SESSION_DIR / f'{sid}.json'
+        p = _session_dir_for_profile().joinpath(f'{sid}.json')
         if not p.exists():
             return None
         try:
@@ -1017,10 +1063,11 @@ def all_sessions(diag=None):
     active_stream_ids = _active_stream_ids()
     # Phase C: try index first for O(1) read; fall back to full scan
     _diag_stage(diag, "all_sessions.index_exists")
-    if SESSION_INDEX_FILE.exists():
+    _index_file = _session_index_file_for_profile()
+    if _index_file.exists():
         try:
             _diag_stage(diag, "all_sessions.read_index")
-            index = json.loads(SESSION_INDEX_FILE.read_text(encoding='utf-8'))
+            index = json.loads(_index_file.read_text(encoding='utf-8'))
             _diag_stage(diag, "all_sessions.prune_index")
             with LOCK:
                 in_memory_ids = set(SESSIONS.keys())
@@ -1091,7 +1138,7 @@ def all_sessions(diag=None):
     # Full scan fallback
     _diag_stage(diag, "all_sessions.full_scan")
     out = []
-    for p in SESSION_DIR.glob('*.json'):
+    for p in _session_dir_for_profile().glob('*.json'):
         if p.name.startswith('_'): continue
         try:
             s = Session.load(p.stem)
@@ -1162,9 +1209,10 @@ def _backfill_project_profiles_if_needed(projects: list) -> bool:
 
     # Build session_id -> profile map for the untagged project_ids.
     session_profile_by_project: dict[str, str] = {}
-    if SESSION_INDEX_FILE.exists():
+    _index_file = _session_index_file_for_profile()
+    if _index_file.exists():
         try:
-            entries = json.loads(SESSION_INDEX_FILE.read_text(encoding='utf-8'))
+            entries = json.loads(_index_file.read_text(encoding='utf-8'))
             untagged_ids = {p['project_id'] for p in untagged if p.get('project_id')}
             for e in entries:
                 pid = e.get('project_id')
@@ -1190,10 +1238,11 @@ def load_projects(*, _migrate: bool = True) -> list:
     callsites that want the raw on-disk shape (test fixtures, e.g.).
     """
     global _projects_migrated
-    if not PROJECTS_FILE.exists():
+    _projects_file = _projects_file_for_profile()
+    if not _projects_file.exists():
         return []
     try:
-        projects = json.loads(PROJECTS_FILE.read_text(encoding='utf-8'))
+        projects = json.loads(_projects_file.read_text(encoding='utf-8'))
     except Exception:
         return []
     if _migrate and not _projects_migrated:
@@ -1207,7 +1256,7 @@ def load_projects(*, _migrate: bool = True) -> list:
                 # rows (which a mutation route could then write back,
                 # silently overwriting the migration).
                 try:
-                    return json.loads(PROJECTS_FILE.read_text(encoding='utf-8'))
+                    return json.loads(_projects_file.read_text(encoding='utf-8'))
                 except Exception:
                     return projects
             if _backfill_project_profiles_if_needed(projects):
@@ -1224,7 +1273,7 @@ def load_projects(*, _migrate: bool = True) -> list:
 
 def save_projects(projects) -> None:
     """Write project list to disk."""
-    PROJECTS_FILE.write_text(json.dumps(projects, ensure_ascii=False, indent=2), encoding='utf-8')
+    _projects_file_for_profile().write_text(json.dumps(projects, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
 CRON_PROJECT_NAME = 'Cron Jobs'
@@ -1618,7 +1667,7 @@ def _resolve_cli_sessions_context():
         _sqlite_file_stat_cache_key(db_path),
         _path_cache_key(projects_dir),
         _path_stat_cache_key(projects_dir),
-        _path_stat_cache_key(SESSION_INDEX_FILE),
+        _path_stat_cache_key(_session_index_file_for_profile()),
     )
     return hermes_home, db_path, cli_profile, cache_key
 

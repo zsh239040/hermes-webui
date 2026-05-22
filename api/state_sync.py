@@ -70,6 +70,23 @@ def sync_session_start(session_id: str, model=None) -> None:
             logger.debug("Failed to close state.db")
 
 
+def sync_session_title(session_id: str, title: str, *, source: str = 'webui', model=None) -> None:
+    """Ensure a session exists in state.db and sync its title."""
+    if not title:
+        return
+    db = _get_state_db()
+    if not db:
+        return
+    try:
+        db.ensure_session(session_id=session_id, source=source, model=model)
+        db.set_session_title(session_id, title)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            logger.debug("Failed to close state.db")
+
+
 def sync_session_usage(session_id: str, input_tokens: int=0, output_tokens: int=0,
                        estimated_cost=None, model=None, title: str=None,
                        message_count: int=None) -> None:

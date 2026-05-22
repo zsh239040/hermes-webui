@@ -2081,16 +2081,16 @@ def _is_cli_session_for_settings(session: dict) -> bool:
 CLI_VISIBLE_SESSION_CAP = 20
 
 
-def _cap_recent_cli_sessions(sessions: list[dict], cli_cap: int = CLI_VISIBLE_SESSION_CAP) -> list[dict]:
-    """Keep only the most recent CLI-visible sessions after filtering."""
-    if cli_cap <= 0:
+def _cap_recent_external_sessions(sessions: list[dict], external_cap: int = CLI_VISIBLE_SESSION_CAP) -> list[dict]:
+    """Keep only the most recent imported non-WebUI sessions after filtering."""
+    if external_cap <= 0:
         return sessions
     kept = []
-    cli_seen = 0
+    external_seen = 0
     for session in sessions:
-        if _is_cli_session_for_settings(session):
-            cli_seen += 1
-            if cli_seen > cli_cap:
+        if _is_messaging_session_record(session) or _is_cli_session_for_settings(session):
+            external_seen += 1
+            if external_seen > external_cap:
                 continue
         kept.append(session)
     return kept
@@ -2172,7 +2172,16 @@ def _keep_latest_messaging_session_per_source(
 ) -> list[dict]:
     """Keep only the newest sidebar row per messaging session identity."""
     if show_previous_messaging_sessions:
-        return sorted(sessions, key=_session_sort_timestamp, reverse=True)
+        seen_session_ids: set[str] = set()
+        kept_previous: list[dict] = []
+        for session in sorted(sessions, key=_session_sort_timestamp, reverse=True):
+            sid = str(session.get("session_id") or "")
+            if sid and sid in seen_session_ids:
+                continue
+            if sid:
+                seen_session_ids.add(sid)
+            kept_previous.append(session)
+        return kept_previous
 
     gateway_metadata = _load_gateway_session_identity_map()
     active_gateway_session_ids = {str(sid) for sid in gateway_metadata.keys() if sid}
@@ -2200,7 +2209,6 @@ def _keep_latest_messaging_session_per_source(
         if _should_hide_stale_messaging_session(session, visible_active_gateway_session_ids, active_gateway_sources):
             continue
         if key in kept_sources:
-            kept_sources.add(key)
             current = best_by_source.get(key)
             if current is None or _session_sort_timestamp(session) > _session_sort_timestamp(current):
                 best_by_source[key] = session
@@ -4113,7 +4121,14 @@ def handle_get(handler, parsed) -> bool:
             )
             if show_cli_sessions:
                 diag.stage("cli_cap")
-                scoped = _cap_recent_cli_sessions(scoped, cli_cap=CLI_VISIBLE_SESSION_CAP)
+                external_cap = settings.get("external_session_history_limit", CLI_VISIBLE_SESSION_CAP)
+                try:
+                    external_cap = int(external_cap)
+                except Exception:
+                    external_cap = CLI_VISIBLE_SESSION_CAP
+                if external_cap <= 0:
+                    external_cap = CLI_VISIBLE_SESSION_CAP
+                scoped = _cap_recent_external_sessions(scoped, external_cap=external_cap)
             diag.stage("redact_sessions")
             safe_merged = []
             for s in scoped:
@@ -4853,6 +4868,16 @@ def handle_post(handler, parsed) -> bool:
         with _get_session_agent_lock(body["session_id"]):
             s.title = str(body["title"]).strip()[:80] or "Untitled"
             s.save()
+            try:
+                from api.state_sync import sync_session_title
+                sync_session_title(
+                    body["session_id"],
+                    s.title,
+                    source=(s.source_tag or 'webui'),
+                    model=s.model,
+                )
+            except Exception as e:
+                return bad(handler, f"Failed to sync session title to state.db: {e}", 409)
         publish_session_list_changed("session_rename")
         return j(handler, {"session": s.compact()})
 
@@ -7441,17 +7466,17 @@ def _handle_live_models(handler, parsed):
 
             # For 'custom' and 'custom:*' providers, provider_model_ids()
             # returns [] because they aren't real hermes_cli endpoints.
-            # Fall back to the custom_providers entries from config.yaml so
-            # the live-model enrichment step can add any models that weren't
-            # already in the static list (issue #1619).
+            # Seed from config.yaml, then merge in any live-discovered models from
+            # the provider's OpenAI-compatible /v1/models endpoint.
             if provider == "custom" or provider.startswith("custom:"):
                 for _cp in _custom_provider_entries_for_request():
                     if custom_provider_entry is None:
                         custom_provider_entry = _cp
                     ids.extend(_custom_provider_model_ids(_cp))
-            
-            # If still no ids, try fetching from base_url directly (OpenAI-compat endpoint)
-            if not ids and (provider == "custom" or provider.startswith("custom:")):
+
+            # Merge live fetch with configured IDs instead of only falling back
+            # when the configured list is empty.
+            if provider == "custom" or provider.startswith("custom:"):
                 _base_url = None
                 _api_key = None
                 if custom_provider_entry:

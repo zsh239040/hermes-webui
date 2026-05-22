@@ -1042,8 +1042,15 @@ function _addLiveModelsToSelect(provider, models, sel){
   // Normalized dedup: strip one @provider: prefix and namespace so
   // 'minimax/minimax-m2.7' matches '@nous:minimax/minimax-m2.7' (#907).
   const _normId=id=>{
-    let s=String(id||'');
-    if(s.startsWith('@')&&s.includes(':')) s=s.substring(s.indexOf(':')+1);
+    let s=String(id||'').trim();
+    if(s.startsWith('@')){
+      const firstColon=s.indexOf(':');
+      if(firstColon!==-1){
+        const rest=s.substring(firstColon+1);
+        if(rest.includes(':') && !rest.includes('/')) s=rest.substring(rest.indexOf(':')+1);
+        else s=rest;
+      }
+    }
     s=s.split('/').pop();
     return s.replace(/-/g,'.').toLowerCase();
   };
@@ -2654,6 +2661,19 @@ function renderMd(raw){
   // ── End MEDIA stash ─────────────────────────────────────────────────────────
   // Pre-pass: decode HTML entities first so markdown processing works correctly.
   // This prevents double-escaping when LLM outputs entities like &lt; &gt; &amp;
+  const normalizeLocalMediaRef=(ref)=>{
+    const s=String(ref||'').trim();
+    if(!s) return s;
+    if(/^file:\/\//i.test(s)){
+      try{
+        const u=new URL(s);
+        if(u.protocol==='file:') return decodeURIComponent(u.pathname||'');
+      }catch(_){
+        return s.replace(/^file:\/+/i,'/');
+      }
+    }
+    return s;
+  };
   const decode=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
   s=decode(s);
   // Pre-pass: convert safe inline HTML tags the model may emit into their
@@ -2916,12 +2936,8 @@ function renderMd(raw){
   function _markdownHref(raw){
     const href=String(raw||'').replace(/"/g,'%22');
     if(/^file:\/\//i.test(href)){
-      try{
-        const path=decodeURIComponent(href.replace(/^file:\/\//i,''));
-        return 'api/media?path='+encodeURIComponent(path)+'&inline=1';
-      }catch(_){
-        return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1';
-      }
+      const normalizedPath=normalizeLocalMediaRef(href);
+      return 'api/media?path='+encodeURIComponent(normalizedPath)+'&inline=1';
     }
     return href;
   }
@@ -5713,14 +5729,51 @@ function _cliToolCardHasDiffSnippet(resultSnippet, patchSnippet){
 function _captureMessageScrollSnapshot(){
   const el=$('messages');
   if(!el) return null;
-  return {top:el.scrollTop};
+  const snapshot={top:el.scrollTop};
+  try{
+    const rows=[...el.querySelectorAll('.msg-row[data-msg-idx], .assistant-segment[data-msg-idx]')];
+    const containerTop=el.getBoundingClientRect().top;
+    for(const row of rows){
+      const rect=row.getBoundingClientRect();
+      if(rect.bottom>containerTop+1){
+        snapshot.anchorMsgIdx=row.dataset.msgIdx||null;
+        snapshot.anchorOffset=rect.top-containerTop;
+        snapshot.anchorRole=row.dataset.role||null;
+        break;
+      }
+    }
+  }catch(_){ }
+  return snapshot;
 }
 function _restoreMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot) return;
   const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
   _programmaticScroll=true;
-  el.scrollTop=Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));
+  let restored=false;
+  const anchorMsgIdx=snapshot.anchorMsgIdx;
+  if(anchorMsgIdx!==undefined&&anchorMsgIdx!==null&&anchorMsgIdx!==''){
+    try{
+      const selectorParts=[];
+      if(snapshot.anchorRole){
+        selectorParts.push(`.msg-row[data-msg-idx="${CSS.escape(String(anchorMsgIdx))}"][data-role="${CSS.escape(String(snapshot.anchorRole))}"]`);
+      }
+      selectorParts.push(`.msg-row[data-msg-idx="${CSS.escape(String(anchorMsgIdx))}"]`);
+      selectorParts.push(`.assistant-segment[data-msg-idx="${CSS.escape(String(anchorMsgIdx))}"]`);
+      const anchor=el.querySelector(selectorParts.join(', '));
+      if(anchor){
+        const containerTop=el.getBoundingClientRect().top;
+        const rect=anchor.getBoundingClientRect();
+        const offset=Number(snapshot.anchorOffset);
+        const nextTop=el.scrollTop+(rect.top-containerTop)-(Number.isFinite(offset)?offset:0);
+        el.scrollTop=Math.max(0,Math.min(nextTop,maxTop));
+        restored=true;
+      }
+    }catch(_){ }
+  }
+  if(!restored){
+    el.scrollTop=Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));
+  }
   _lastScrollTop=el.scrollTop;
   requestAnimationFrame(()=>{ setTimeout(()=>{_programmaticScroll=false;},0); });
 }

@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 MESSAGING_SOURCES = {
     'discord',
     'email',
+    'qqbot',
     'slack',
     'telegram',
     'weixin',
@@ -24,6 +25,7 @@ SOURCE_LABELS = {
     'cron': 'Cron',
     'discord': 'Discord',
     'email': 'Email',
+    'qqbot': 'QQ',
     'slack': 'Slack',
     'telegram': 'Telegram',
     'tool': 'Tool',
@@ -170,6 +172,11 @@ def is_cli_session_row_visible(row: dict) -> bool:
     if not isinstance(row, dict):
         return False
     if not is_cli_session_row(row):
+        return True
+
+    session_source = str(row.get("session_source") or "").strip().lower()
+    raw_source = str(row.get("raw_source") or row.get("source") or "").strip().lower()
+    if session_source == "api" or raw_source == "api_server":
         return True
 
     message_count = _as_positive_int(row.get("actual_message_count") or row.get("message_count"))
